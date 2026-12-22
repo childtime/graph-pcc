@@ -1,14 +1,29 @@
-import torch
 import os
 import sys
-sys.path.append(os.getcwd())
+import ctypes
+import glob
+
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(REPO_ROOT)
+
+conda_prefix = os.path.dirname(os.path.dirname(sys.executable))
+conda_libstdcpp = os.path.join(conda_prefix, "lib", "libstdc++.so.6")
+if os.path.exists(conda_libstdcpp):
+    ctypes.CDLL(conda_libstdcpp, mode=ctypes.RTLD_GLOBAL)
+
+for extension_path in glob.glob(os.path.join(REPO_ROOT, "models", "Chamfer3D", "build", "lib.*")) + [
+    os.path.join(REPO_ROOT, "models", "pointops"),
+    os.path.join(REPO_ROOT, "models", "pointops", "src"),
+]:
+    if os.path.exists(extension_path) and extension_path not in sys.path:
+        sys.path.insert(0, extension_path)
+
+import torch
 from models.autoencoder import AutoEncoder
 import time
 import argparse
 from datetime import datetime
 import torch.optim as optim
-import wandb
-from torch.utils.tensorboard import SummaryWriter
 from models.utils import  AverageMeter, str2bool
 from dataset.dataset import CompressDataset
 from args.shapenet_args import parse_shapenet_args
@@ -17,7 +32,6 @@ from torch.optim.lr_scheduler import StepLR
 from models.Chamfer3D.dist_chamfer_3D import chamfer_3DDist
 chamfer_dist = chamfer_3DDist()
 device = torch.device("cuda:0")
-
 
 
 def train(args):
@@ -32,6 +46,11 @@ def train(args):
     # load data
     train_dataset = CompressDataset(data_path=args.train_data_path, cube_size=args.train_cube_size, batch_size=args.batch_size)
     train_loader = torch.utils.data.DataLoader(dataset=train_dataset, shuffle=True, batch_size=args.batch_size, num_workers=12)
+    total_train_steps = len(train_loader)
+    if args.max_train_steps is not None:
+        if args.max_train_steps <= 0:
+            raise ValueError('--max_train_steps must be a positive integer')
+        total_train_steps = min(total_train_steps, args.max_train_steps)
 
     val_dataset = CompressDataset(data_path=args.val_data_path, cube_size=args.val_cube_size, batch_size=args.batch_size)
     val_loader = torch.utils.data.DataLoader(dataset=val_dataset, batch_size=args.batch_size, num_workers=12)
@@ -45,10 +64,7 @@ def train(args):
 
     # create the model
     model = AutoEncoder(args).to(device)
-    # print("model parameter : ", sum(p.numel() for p in model.parameters()))
-
     print('Training Arguments:', args)
-    # print('Model Architecture:', model)
 
     # optimizer for autoencoder
     parameters = set(p for n, p in model.named_parameters() if not n.endswith(".quantiles"))
@@ -116,9 +132,12 @@ def train(args):
                 print("train epoch: %d/%d, iters: %d/%d, loss: %f, avg chamfer loss: %f, "
                       "avg density loss: %f, avg pts num loss: %f, avg latent xyzs loss: %f, "
                       "avg normal loss: %f, avg bpp loss: %f, avg aux loss: %f" %
-                      (epoch+1, args.epochs, i+1, len(train_loader), epoch_loss.get_avg(), epoch_chamfer_loss.get_avg(),
+                      (epoch+1, args.epochs, i+1, total_train_steps, epoch_loss.get_avg(), epoch_chamfer_loss.get_avg(),
                        epoch_density_loss.get_avg(), epoch_pts_num_loss.get_avg(), epoch_latent_xyzs_loss.get_avg(),
                        epoch_normal_loss.get_avg(), epoch_bpp_loss.get_avg(), epoch_aux_loss.get_avg()))
+
+            if i + 1 >= total_train_steps:
+                break
 
         scheduler_steplr.step()
 
@@ -138,7 +157,7 @@ def train(args):
         val_normal_loss = AverageMeter()
         val_bpp = AverageMeter()
         with torch.no_grad():
-            for input_dict in val_loader:
+            for i, input_dict in enumerate(val_loader):
                 # xyzs: (b, n, c)
                 input = input_dict['xyzs'].cuda()
                 # (b, c, n)
@@ -162,7 +181,9 @@ def train(args):
                 val_chamfer_loss.update(chamfer_loss.item())
                 val_normal_loss.update(loss_items['normal_loss'])
                 val_bpp.update(bpp.item())
-        # wandb.log({"epoch":epoch, "loss":loss, "chamfer loss":chamfer_loss})
+
+                if args.max_val_steps is not None and i + 1 >= args.max_val_steps:
+                    break
         # print loss
         print("val epoch: %d/%d, val bpp: %f, val chamfer loss: %f, val normal loss: %f" %
               (epoch+1, args.epochs, val_bpp.get_avg(), val_chamfer_loss.get_avg(), val_normal_loss.get_avg()))
@@ -176,13 +197,15 @@ def train(args):
             # update best val chamfer loss
             if cur_val_chamfer_loss < best_val_chamfer_loss:
                 best_val_chamfer_loss = cur_val_chamfer_loss
-    # wandb.finish()
+    print("Training finished")
 
 
 
 def reset_model_args(train_args, model_args):
     for arg in vars(train_args):
-        setattr(model_args, arg, getattr(train_args, arg))
+        value = getattr(train_args, arg)
+        if value is not None:
+            setattr(model_args, arg, value)
 
 
 
@@ -191,25 +214,27 @@ def parse_train_args():
     parser = argparse.ArgumentParser(description='Training Arguments')
 
     parser.add_argument('--dataset', default='shapenet', type=str, help='shapenet or semantickitti or mvub')
-    parser.add_argument('--batch_size', default=8, type=int, help='the performance will degrade if batch_size is larger than 1!')
-    parser.add_argument('--downsample_rate', default=[0.25, 0.25], nargs='+', type=float, help='downsample rate')
-    parser.add_argument('--max_upsample_num', default=[8, 8, 8], nargs='+', type=int, help='max upsmaple number, reversely symmetric with downsample_rate')
-    parser.add_argument('--bpp_lambda', default=1e-4, type=float, help='bpp loss coefficient')
+    parser.add_argument('--batch_size', default=None, type=int, help='the performance will degrade if batch_size is larger than 1!')
+    parser.add_argument('--downsample_rate', default=None, nargs='+', type=float, help='downsample rate')
+    parser.add_argument('--max_upsample_num', default=None, nargs='+', type=int, help='max upsmaple number, reversely symmetric with downsample_rate')
+    parser.add_argument('--bpp_lambda', default=None, type=float, help='bpp loss coefficient')
     # normal compression
-    parser.add_argument('--compress_normal', default=False, type=str2bool, help='whether compress normals')
+    parser.add_argument('--compress_normal', default=None, type=str2bool, help='whether compress normals')
     # compress latent xyzs
-    parser.add_argument('--quantize_latent_xyzs', default=True, type=str2bool, help='whether compress latent xyzs')
-    parser.add_argument('--latent_xyzs_conv_mode', default='edge_conv', type=str, help='latent xyzs conv mode, mlp or edge_conv')
+    parser.add_argument('--quantize_latent_xyzs', default=None, type=str2bool, help='whether compress latent xyzs')
+    parser.add_argument('--latent_xyzs_conv_mode', default=None, type=str, help='latent xyzs conv mode, mlp or edge_conv')
     # sub_point_conv mode
-    parser.add_argument('--sub_point_conv_mode', default='mlp', type=str, help='sub-point conv mode, mlp or edge_conv')
-    parser.add_argument('--output_path', default='./output', type=str, help='output path')
-    parser.add_argument('--dilations', default=[1, 2, 4], type=int, help='dilation in DenseGCN')
-    parser.add_argument('--r', default=8, type=int, help='upsampling ratio')
-    parser.add_argument('--n_idgcn_blocks', default=3, type=int, help='number of inception dense blocks')
-    parser.add_argument('--n_dgcn_blocks', default=3, type=int, help='number of DenseGCNBlocks in the DenseGCN')
-    parser.add_argument('--channels', default=32, type=int, help='number of channels for gcn')
+    parser.add_argument('--sub_point_conv_mode', default=None, type=str, help='sub-point conv mode, mlp or edge_conv')
+    parser.add_argument('--output_path', default=None, type=str, help='output path')
+    parser.add_argument('--dilations', default=None, nargs='+', type=int, help='dilation in DenseGCN')
+    parser.add_argument('--r', default=None, type=int, help='upsampling ratio')
+    parser.add_argument('--n_idgcn_blocks', default=None, type=int, help='number of inception dense blocks')
+    parser.add_argument('--n_dgcn_blocks', default=None, type=int, help='number of DenseGCNBlocks in the DenseGCN')
+    parser.add_argument('--channels', default=None, type=int, help='number of channels for gcn')
+    parser.add_argument('--max_train_steps', default=None, type=int, help='maximum train steps per epoch')
+    parser.add_argument('--max_val_steps', default=None, type=int, help='maximum validation steps per epoch')
 
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args()
     return args
 
 
@@ -218,10 +243,8 @@ def parse_train_args():
 if __name__ == "__main__":
     train_args = parse_train_args()
     assert train_args.dataset in ['shapenet', 'semantickitti', 'mvub']
-    # wandb.init(project="pugcn",
-            #    config=train_args)
-    if train_args.dataset == 'shapenet' or 'mvub':
-        model_args = parse_shapenet_args()
+    if train_args.dataset in ['shapenet', 'mvub']:
+        model_args = parse_shapenet_args(train_args.dataset)
     else:
         model_args = parse_semantickitti_args()
 

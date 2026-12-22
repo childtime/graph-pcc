@@ -1,11 +1,26 @@
-import torch
 import os
 import sys
-sys.path.append(os.getcwd())
+import ctypes
+import glob
+
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, REPO_ROOT)
+conda_libstdcpp = os.path.join(os.path.dirname(os.path.dirname(sys.executable)), 'lib', 'libstdc++.so.6')
+if os.path.exists(conda_libstdcpp):
+    ctypes.CDLL(conda_libstdcpp, mode=ctypes.RTLD_GLOBAL)
+for extension_path in glob.glob(os.path.join(REPO_ROOT, 'models', 'Chamfer3D', 'build', 'lib.*')) + [
+    os.path.join(REPO_ROOT, 'models', 'pointops'),
+    os.path.join(REPO_ROOT, 'models', 'pointops', 'src'),
+]:
+    if os.path.exists(extension_path) and extension_path not in sys.path:
+        sys.path.insert(0, extension_path)
+
+import torch
 import numpy as np
 from models.autoencoder import AutoEncoder
 import time
 import argparse
+from datetime import datetime
 from args.shapenet_args import parse_shapenet_args
 from args.semantickitti_args import parse_semantickitti_args
 from models.utils import save_pcd,save_pcd_norm, AverageMeter, str2bool
@@ -15,11 +30,8 @@ from metrics.density import get_density_metric
 from metrics.F1Score import get_f1_score
 from models.Chamfer3D.dist_chamfer_3D import chamfer_3DDist
 
-from metrics.pc_error import pc_error
-
 chamfer_dist = chamfer_3DDist()
 device = torch.device("cuda:0")
-# sudo chmod 777 tmc3 pc_error_d
 def add_xyz_noise(input_feats, sigma=0.0, clip=None, noise_type="gaussian"):
     """
     input_feats: (B, C, N), xyz in input_feats[:, :3, :]
@@ -61,10 +73,18 @@ def make_dirs(save_dir):
     return gt_patch_dir, pred_patch_dir, gt_merge_dir, pred_merge_dir
 
 
+def make_test_save_dir(args):
+    experiment_id = os.path.basename(os.path.dirname(os.path.dirname(args.model_path)))
+    run_id = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    save_dir = os.path.join(args.output_path, experiment_id, 'test', run_id, 'pcd')
+    print('Point cloud output:', os.path.abspath(save_dir))
+    return save_dir
+
+
 def load_model(args, model_path):
     # load model
     model = AutoEncoder(args).to(device)
-    model.load_state_dict(torch.load(model_path))
+    model.load_state_dict(torch.load(model_path, map_location=device))
     # update entropy bottleneck
     model.feats_eblock.update(force=True)
     if args.quantize_latent_xyzs == True:
@@ -140,6 +160,8 @@ def decompress(args, model, latent_xyzs_str, xyzs_size, latent_feats_str, feats_
 
 
 def test_xyzs(args):
+    model_path = args.model_path
+    model = load_model(args, model_path)
     # load data
     test_dataset = CompressDataset(data_path=args.test_data_path, cube_size=args.test_cube_size)
     test_loader = torch.utils.data.DataLoader(dataset=test_dataset, batch_size=args.batch_size)
@@ -147,9 +169,7 @@ def test_xyzs(args):
     pcd_last_patch_num = test_dataset.pcd_last_patch_num
 
     # set up folders for saving point clouds
-    model_path = args.model_path
-    experiment_id = model_path.split('/')[-3]
-    save_dir = os.path.join(args.output_path, experiment_id, 'pcd')
+    save_dir = make_test_save_dir(args)
     gt_patch_dir, pred_patch_dir, gt_merge_dir, pred_merge_dir = make_dirs(save_dir)
 
     # metrics
@@ -171,7 +191,6 @@ def test_xyzs(args):
     pcd_gt_patches = []
     pcd_pred_patches = []
     # load model
-    model = load_model(args, model_path)
     # test
     with torch.no_grad():
         for i, input_dict in enumerate(test_loader):
@@ -217,23 +236,16 @@ def test_xyzs(args):
             patch_bpp.update(actual_bpp)
             pcd_bpp.update(actual_bpp)
 
-            # memory_allocated = torch.cuda.memory_allocated()
-            # print(f"上采样前 当前 GPU 显存占用: {memory_allocated / 1024 / 1024:.2f} MB")
-            
             # decompress
             pred_patches, upsampled_feats, decode_time \
                 = decompress(args, model, latent_xyzs_str, xyzs_size, latent_feats_str, feats_size)
             patch_decode_time.update(decode_time)
-
-            # memory_allocated = torch.cuda.memory_allocated()
-            # print(f"上采样后 当前 GPU 显存占用: {memory_allocated / 1024 / 1024:.2f} MB")
 
             # calculate metrics
             # (b, 3, n) -> (b, n, 3)
             gt_patches = gt_patches.permute(0, 2, 1).contiguous()
             pred_patches = pred_patches.permute(0, 2, 1).contiguous()
             # chamfer distance
-                        # chamfer distance
             gt2pred_loss, pred2gt_loss, _, _ = chamfer_dist(gt_patches, pred_patches)
             chamfer_loss = gt2pred_loss.mean() + pred2gt_loss.mean()
             patch_chamfer_loss.update(chamfer_loss.item())
@@ -285,6 +297,9 @@ def test_xyzs(args):
             print("patch:", i, "patch bpp:", actual_bpp, "chamfer loss:", chamfer_loss.item(),
                   "psnr:", psnr.item(), "density metric:", density_metric.item(),
                   "encode time:", encode_time, "decode time:", decode_time)
+            if args.max_test_steps is not None and i + 1 >= args.max_test_steps:
+                print('Stopped after', i + 1, 'test patches; results are partial.')
+                break
 
     # averaged metrics of the whole dataset
     print("avg patch bpp:", patch_bpp.get_avg())
@@ -296,6 +311,8 @@ def test_xyzs(args):
 
 
 def test_normals(args):
+    model_path = args.model_path
+    model = load_model(args, model_path)
     # load data
     test_dataset = CompressDataset(data_path=args.test_data_path, cube_size=args.test_cube_size)
     test_loader = torch.utils.data.DataLoader(dataset=test_dataset, batch_size=args.batch_size)
@@ -303,14 +320,8 @@ def test_normals(args):
     pcd_last_patch_num = test_dataset.pcd_last_patch_num
 
     # set up folders for saving point clouds
-    model_path = args.model_path
-    experiment_id = model_path.split('/')[-3]
-    save_dir = os.path.join(args.output_path, experiment_id, 'pcd')
+    save_dir = make_test_save_dir(args)
     gt_patch_dir, pred_patch_dir, gt_merge_dir, pred_merge_dir = make_dirs(save_dir)
-
-    # load model
-    args.in_fdim = 6
-    model = load_model(args, model_path)
 
     # metrics
     patch_bpp = AverageMeter()
@@ -405,6 +416,9 @@ def test_normals(args):
             # current patch
             print("patch:", i, "patch bpp:", actual_bpp, "f1 score loss:", f1_score,
                   "encode time:", encode_time, "decode time:", decode_time)
+            if args.max_test_steps is not None and i + 1 >= args.max_test_steps:
+                print('Stopped after', i + 1, 'test patches; results are partial.')
+                break
 
     # averaged metrics of the whole dataset
     print("avg patch bpp:", patch_bpp.get_avg())
@@ -415,61 +429,75 @@ def test_normals(args):
 
 
 
-def reset_model_args(test_args, model_args):
-    for arg in vars(test_args):
-        setattr(model_args, arg, getattr(test_args, arg))
+def parse_test_args(argv=None):
+    parser = argparse.ArgumentParser(description='Test point cloud compression')
+    parser.add_argument('--dataset', choices=['shapenet', 'semantickitti', 'mvub'], default='shapenet')
+    parser.add_argument('--model_path', required=True, help='checkpoint path')
+    parser.add_argument('--batch_size', type=int, default=1, help='test batch size; must be 1')
+    parser.add_argument('--test_data_path', default=None)
+    parser.add_argument('--test_cube_size', type=int, default=None)
+    parser.add_argument('--output_path', default=None, help='root for saved test outputs')
+    parser.add_argument('--max_test_steps', type=int, default=None, help='optional limit on processed patches')
+    parser.add_argument('--peak', type=float, default=None, help='PSNR peak; otherwise computed from test data')
+    parser.add_argument('--downsample_rate', nargs='+', type=float, default=None)
+    parser.add_argument('--max_upsample_num', nargs='+', type=int, default=None)
+    parser.add_argument('--bpp_lambda', type=float, default=None)
+    parser.add_argument('--compress_normal', type=str2bool, default=None)
+    parser.add_argument('--quantize_latent_xyzs', type=str2bool, default=None)
+    parser.add_argument('--latent_xyzs_conv_mode', choices=['mlp', 'edge_conv'], default=None)
+    parser.add_argument('--sub_point_conv_mode', choices=['mlp', 'edge_conv'], default=None)
+    parser.add_argument('--r', type=int, default=None)
+    parser.add_argument('--n_idgcn_blocks', type=int, default=None)
+    parser.add_argument('--n_dgcn_blocks', type=int, default=None)
+    parser.add_argument('--channels', type=int, default=None)
+    parser.add_argument('--k', type=int, default=None)
+    parser.add_argument('--dilations', nargs='+', type=int, default=None)
+    return parser.parse_args(argv)
 
 
-
-
-def parse_test_args():
-    parser = argparse.ArgumentParser(description='Test Arguments')
-
-    # dataset
-    parser.add_argument('--dataset', default='shapenet', type=str, help='shapenet or semantickitti or mvub')
-    # parser.add_argument('--model_path', default='/data_214/output/2024-10-14T09:09:59.505155/ckpt/ckpt-best.pth', type=str, help='path to ckpt')
-    parser.add_argument('--model_path', default='/media/dell/SDD1/workspace/dpcc/output/2026-03-26T16:43:16.194683/ckpt/ckpt-best.pth', type=str, help='path to ckpt')
-    parser.add_argument('--batch_size', default=1, type=int, help='the test batch_size must be 1')
-    parser.add_argument('--downsample_rate', default=[0.25, 0.25], nargs='+', type=float, help='downsample rate')
-    parser.add_argument('--max_upsample_num', default=[8, 8, 8], nargs='+', type=int, help='max upsmaple number, reversely symmetric with downsample_rate')
-    parser.add_argument('--bpp_lambda', default=1e-4, type=float, help='bpp loss coefficient')
-    # normal compression
-    parser.add_argument('--compress_normal', default=False, type=str2bool, help='whether compress normals')
-    # compress latent xyzs
-    parser.add_argument('--quantize_latent_xyzs', default=True, type=str2bool, help='whether compress latent xyzs')
-    parser.add_argument('--latent_xyzs_conv_mode', default='edge_conv', type=str, help='latent xyzs conv mode, mlp or edge_conv')
-    # sub_point_conv mode
-    parser.add_argument('--sub_point_conv_mode', default='mlp', type=str, help='sub-point conv mode, mlp or edge_conv')
-    parser.add_argument('--r', default=8, type=int, help='upsampling ratio')
-    parser.add_argument('--n_idgcn_blocks', default=3, type=int, help='number of inception dense blocks')
-    parser.add_argument('--n_dgcn_blocks', default=3, type=int, help='number of DenseGCNBlocks in the DenseGCN')
-    parser.add_argument('--channels', default=32, type=int, help='number of channels for gcn')
-    # robustness: noise injection at test time
-    parser.add_argument('--noise_sigma', default=0.0520, type=float, help='std of xyz noise (test only) gs[O.O1-0.02-0.03] uniform[0.0173-0.0346-0.0520]')
-    parser.add_argument('--noise_type', default='uniform', type=str, choices=['gaussian', 'uniform'])
-    parser.add_argument('--noise_clip', default=None, type=float, help='optional clip for noise amplitude')
-
-    
-    args = parser.parse_args()
-    return args
-
-
-
-
-if __name__ == "__main__":
-    test_args = parse_test_args()
-    assert test_args.dataset in ['shapenet', 'semantickitti', 'mvub']
-    # the test batch_size must be 1
-    assert test_args.batch_size == 1
-
-    if test_args.dataset == 'shapenet' or 'mvub':
-        model_args = parse_shapenet_args()
+def build_test_args(test_args):
+    if test_args.dataset in ('shapenet', 'mvub'):
+        model_args = parse_shapenet_args(test_args.dataset, argv=[])
     else:
-        model_args = parse_semantickitti_args()
+        model_args = parse_semantickitti_args(argv=[])
 
-    reset_model_args(test_args, model_args)
+    for name, value in vars(test_args).items():
+        if value is not None:
+            setattr(model_args, name, value)
+    model_args.dataset = test_args.dataset
+    model_args.batch_size = test_args.batch_size
+    model_args.max_test_steps = test_args.max_test_steps
+    model_args.model_path = os.path.abspath(model_args.model_path)
+    if model_args.compress_normal:
+        model_args.in_fdim = 6
+    return model_args
 
-    if model_args.compress_normal == False:
-        test_xyzs(model_args)
+
+def main(argv=None):
+    test_args = parse_test_args(argv)
+    if test_args.batch_size != 1:
+        raise ValueError('Test batch_size must be 1')
+    if test_args.max_test_steps is not None and test_args.max_test_steps <= 0:
+        raise ValueError('--max_test_steps must be a positive integer')
+    if test_args.peak is not None and test_args.peak <= 0:
+        raise ValueError('--peak must be positive')
+    args = build_test_args(test_args)
+    if not os.path.isfile(args.model_path):
+        raise FileNotFoundError('Checkpoint not found: ' + args.model_path)
+    if not os.path.isfile(args.test_data_path):
+        raise FileNotFoundError('Test dataset not found: ' + args.test_data_path)
+    print('Checkpoint:', args.model_path)
+    print('Test dataset:', args.test_data_path)
+    print('Test/model arguments:', args)
+    print('Checkpoint does not store training arguments; verify these settings against the training log.')
+    print('PSNR and BPP below are patch-level metrics; BPP excludes point-cloud metadata.')
+    if args.peak is None and not args.compress_normal:
+        print('PSNR peak will be computed by scanning the test dataset before the first result.')
+    if not args.compress_normal:
+        test_xyzs(args)
     else:
-        test_normals(model_args)
+        test_normals(args)
+
+
+if __name__ == '__main__':
+    main()

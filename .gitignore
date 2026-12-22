@@ -1,0 +1,28 @@
+# Data, training and evaluation artifacts
+/data
+/output
+*.pkl
+*.pth
+*.pt
+*.ckpt
+/metrics/pc_error_d
+/metrics/tmc3
+
+# Python and extension build artifacts
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.a
+build/
+dist/
+*.egg-info/
+.ninja_*
+build.ninja
+
+# Local environment and editor files
+.venv/
+venv/
+.ipynb_checkpoints/
+.vscode/
+.idea/
