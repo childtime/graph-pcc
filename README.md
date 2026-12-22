@@ -34,8 +34,6 @@ ShapeNet preparation also requires the [Manifold](https://github.com/hjwdzh/Mani
 python train.py --dataset shapenet --epochs 30 --bpp_lambda 1e-2
 ```
 
-Checkpoints are written to `output/<experiment time>/ckpt/`. The ShapeNet default limits each epoch to 3000 batches; `--max_train_steps` can change this limit. Other model and dataset options are defined in `args/` and exposed through `train.py --help`. Record the complete training arguments printed at startup: checkpoints contain model weights but do not store the training configuration.
-
 ## Evaluation
 
 ```bash
