@@ -16,8 +16,6 @@ python setup.py build_ext --inplace
 cd ../..
 ```
 
-Set `TORCH_CUDA_ARCH_LIST` to the target GPU architecture when required (for example, `8.0` for an A100). The original Chamfer wrapper is used here; if its binary does not support the GPU, kernel errors may be printed without stopping execution and the reported losses may be invalid. Check the build and verify the forward and backward results on the target hardware before training.
-
 ## Data
 
 Datasets and pretrained weights are not included. Download datasets separately, following their terms of use. The default prepared-file paths are specified in `args/shapenet_args.py` and `args/semantickitti_args.py`; data preprocessing may be configured with:
