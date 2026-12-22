@@ -1,4 +1,4 @@
-# dpccv2
+# Graph-pcc
 
 Point cloud compression experiments based on [D-PCC](https://github.com/yunhe20/D-PCC), with graph-based sampling and feature extraction. This repository is a modified experimental implementation; it is not the official D-PCC implementation. Please compare the configuration, dataset preparation and evaluation protocol before comparing results with a paper.
 
