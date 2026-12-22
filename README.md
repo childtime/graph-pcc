@@ -42,8 +42,6 @@ python test.py --dataset shapenet --model_path /path/to/ckpt-best.pth
 
 Supply `--test_data_path` if the prepared test data is elsewhere, and match model parameters to those used during training. The output includes patch averages. The reported BPP counts compressed payload and excludes point-cloud metadata; PSNR aggregation excludes infinite patch values. These metrics and their aggregation are not automatically equivalent to those used in other implementations or papers. CUDA timing is not synchronized, so the displayed encode/decode times should not be treated as a rigorous benchmark.
 
-`metrics/pc_error.py` is an optional wrapper around the external `pc_error_d` program, which is not bundled; the normal test command uses the repository's Python metrics instead.
-
 ## Acknowledgments
 
 This project uses code based on [D-PCC](https://github.com/yunhe20/D-PCC) and incorporates components from [PU-GCN](https://github.com/guochengqian/PU-GCN). D-PCC acknowledges [DEPOCO](https://github.com/PRBonn/deep-point-map-compression), [PAConv](https://github.com/CVMI-Lab/PAConv), [Point Transformer](https://github.com/qq456cvb/Point-Transformers), and [MCCNN](https://github.com/viscom-ulm/MCCNN). Check the applicable licenses and attribution requirements for all incorporated components before distribution.
